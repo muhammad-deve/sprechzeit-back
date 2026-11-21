@@ -1,0 +1,16 @@
+# secrets
+.env
+
+# build output and local runs
+sprechzeit
+sprechzeit.exe
+sprechzeit-test.exe
+*.log
+logs/
+
+# the frontend is built into web/dist by the front repo (go:embed needs the folder)
+web/dist/*
+!web/dist/.gitkeep
+
+# raw PCM greeting cache, regenerated at start
+web/cache/
