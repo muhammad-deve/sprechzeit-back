@@ -126,15 +126,26 @@ func (s *Session) buildReport(ctx context.Context) Report {
 	}
 	var lastErr error
 	// Each model has its own quota: fall back to a different model, not a retry of the same one.
+	// Claude goes first when configured.
+	type attempt struct {
+		model    string
+		timeout  time.Duration
+		generate func(ctx context.Context, model, system, prompt string, schema map[string]any) ([]byte, error)
+	}
+	var attempts []attempt
+	if s.deps.Claude != nil {
+		attempts = append(attempts, attempt{s.deps.Cfg.ClaudeReport, 30 * time.Second, s.deps.Claude.GenerateJSON})
+	}
 	var models []string
 	for _, m := range append([]string{s.deps.Cfg.ReportModel}, s.deps.Cfg.ChatModels()...) {
 		if !slices.Contains(models, m) {
 			models = append(models, m)
+			attempts = append(attempts, attempt{m, 35 * time.Second, s.deps.Gemini.GenerateJSON})
 		}
 	}
-	for _, model := range models {
-		mctx, cancel := context.WithTimeout(ctx, 35*time.Second)
-		raw, err := s.deps.Gemini.GenerateJSON(mctx, model, reportSystem(), prompt, reportSchema)
+	for _, a := range attempts {
+		mctx, cancel := context.WithTimeout(ctx, a.timeout)
+		raw, err := a.generate(mctx, a.model, reportSystem(), prompt, reportSchema)
 		cancel()
 		if err == nil {
 			err = json.Unmarshal(raw, &out)
@@ -144,7 +155,7 @@ func (s *Session) buildReport(ctx context.Context) Report {
 			break
 		}
 		lastErr = err
-		s.log.Warn("report generation failed", "model", model, "err", err)
+		s.log.Warn("report generation failed", "model", a.model, "err", err)
 		if ctx.Err() != nil {
 			break
 		}

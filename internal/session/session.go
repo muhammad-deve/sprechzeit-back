@@ -21,6 +21,7 @@ import (
 
 	"sprechzeit/internal/assets"
 	"sprechzeit/internal/catalog"
+	"sprechzeit/internal/claude"
 	"sprechzeit/internal/config"
 	"sprechzeit/internal/deepgram"
 	"sprechzeit/internal/gemini"
@@ -119,6 +120,7 @@ func sanitize(s string, max int) string {
 type Deps struct {
 	Cfg     config.Config
 	Gemini  *gemini.Client
+	Claude  *claude.Client // nil: Gemini generates all text
 	Assets  *assets.Store
 	Log     *slog.Logger
 	Metrics *Metrics
@@ -225,6 +227,15 @@ func Run(ctx context.Context, conn *websocket.Conn, deps Deps, ip string) {
 			log.Warn("gemini warm-up failed", "err", err)
 		}
 	}()
+	if deps.Claude != nil {
+		go func() {
+			wctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			defer cancel()
+			if err := deps.Claude.Warm(wctx, deps.Cfg.ClaudeChat); err != nil {
+				log.Warn("claude warm-up failed", "err", err)
+			}
+		}()
+	}
 
 	dg, err := deepgram.Open(s.ctx, deps.Cfg.DeepgramKey, deepgram.Options{Language: set.Lang.STTCode()}, log)
 	if err != nil {

@@ -16,6 +16,9 @@ type Config struct {
 	Port            string
 	GeminiKey       string
 	DeepgramKey     string
+	ClaudeKey       string // optional: without it Gemini generates all text
+	ClaudeChat      string // conversation model tried before ChatModels
+	ClaudeReport    string // report model tried before ReportModel
 	ChatModel       string
 	ChatFallback    string // used when ChatModel's quota is exhausted
 	ReportModel     string
@@ -80,6 +83,9 @@ func Load() (Config, error) {
 		Port:            env("PORT", "8081"),
 		GeminiKey:       env("GEMINI_API_KEY", ""),
 		DeepgramKey:     env("DEEPGRAM_API_KEY", ""),
+		ClaudeKey:       env("CLAUDE_API_KEY", ""),
+		ClaudeChat:      env("CLAUDE_CHAT_MODEL", "claude-haiku-5-5"),
+		ClaudeReport:    env("CLAUDE_REPORT_MODEL", "claude-sonnet-5-5"),
 		ChatModel:       env("GEMINI_CHAT_MODEL", "gemini-3-flash-preview"),
 		ChatFallback:    env("GEMINI_CHAT_FALLBACK_MODEL", "gemini-3.1-flash-lite"),
 		ReportModel:     env("GEMINI_REPORT_MODEL", "gemini-3-flash-preview"),

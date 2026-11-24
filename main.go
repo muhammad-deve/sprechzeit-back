@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"sprechzeit/internal/assets"
+	"sprechzeit/internal/claude"
 	"sprechzeit/internal/config"
 	"sprechzeit/internal/deepgram"
 	"sprechzeit/internal/gemini"
@@ -43,11 +44,15 @@ func main() {
 
 	gm := gemini.New(cfg.GeminiKey)
 	gm.HedgeAfter = cfg.HedgeAfter
+	var cl *claude.Client
+	if cfg.ClaudeKey != "" {
+		cl = claude.New(cfg.ClaudeKey)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if !cfg.SkipSmokeTest {
-		if err := smokeTest(ctx, cfg, gm, log); err != nil {
+		if err := smokeTest(ctx, cfg, gm, cl, log); err != nil {
 			log.Error("startup smoke test failed: check your API keys in .env", "err", err)
 			os.Exit(1)
 		}
@@ -81,7 +86,7 @@ func main() {
 		}()
 	}
 
-	deps := session.Deps{Cfg: cfg, Gemini: gm, Assets: store, Log: log, Metrics: session.NewMetrics()}
+	deps := session.Deps{Cfg: cfg, Gemini: gm, Claude: cl, Assets: store, Log: log, Metrics: session.NewMetrics()}
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           server.New(deps, web.Dist()).Handler(),
@@ -94,7 +99,11 @@ func main() {
 		defer cancel()
 		srv.Shutdown(sctx)
 	}()
-	log.Info("listening", "url", "http://localhost:"+cfg.Port, "chat_model", cfg.ChatModel, "tts_model", cfg.TTSModel, "report_model", cfg.ReportModel)
+	chatModel, reportModel := cfg.ChatModel, cfg.ReportModel
+	if cl != nil {
+		chatModel, reportModel = cfg.ClaudeChat, cfg.ClaudeReport
+	}
+	log.Info("listening", "url", "http://localhost:"+cfg.Port, "chat_model", chatModel, "tts_model", cfg.TTSModel, "report_model", reportModel)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("server stopped", "err", err)
 		os.Exit(1)
@@ -102,8 +111,9 @@ func main() {
 }
 
 // smokeTest makes one tiny request to each external API. Invalid keys or
-// unknown models fail startup; temporary overload only logs a warning.
-func smokeTest(ctx context.Context, cfg config.Config, gm *gemini.Client, log *slog.Logger) error {
+// unknown models fail startup; temporary overload only logs a warning, and so
+// does any Claude error, as Gemini takes over.
+func smokeTest(ctx context.Context, cfg config.Config, gm *gemini.Client, cl *claude.Client, log *slog.Logger) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	type result struct {
@@ -130,6 +140,12 @@ func smokeTest(ctx context.Context, cfg config.Config, gm *gemini.Client, log *s
 			return err
 		},
 	}
+	const claudeCheck = "claude text"
+	if cl != nil {
+		checks[claudeCheck] = func() error {
+			return cl.StreamChat(ctx, gemini.ChatRequest{Model: cfg.ClaudeChat, Contents: []gemini.Content{gemini.Text("user", "Reply with the single word OK.")}, MaxOutputTokens: 16}, func(string) {})
+		}
+	}
 	results := make(chan result, len(checks))
 	var wg sync.WaitGroup
 	for name, fn := range checks {
@@ -147,6 +163,8 @@ func smokeTest(ctx context.Context, cfg config.Config, gm *gemini.Client, log *s
 		switch {
 		case r.err == nil:
 			log.Info("smoke test ok", "api", r.name, "took", r.took.Round(time.Millisecond))
+		case r.name == claudeCheck:
+			log.Warn("smoke test: claude unavailable, gemini will generate text", "fix_config", claude.IsConfig(r.err), "err", r.err)
 		case gemini.IsBusy(r.err):
 			log.Warn("smoke test: service busy, continuing", "api", r.name, "err", r.err)
 		default:

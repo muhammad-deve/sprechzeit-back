@@ -190,27 +190,7 @@ func (g *generation) run() {
 				push(sen)
 			}
 		}
-		var err error
-		// If a model's quota is exhausted before it produced any text, try the next one.
-		for i, model := range s.deps.Cfg.ChatModels() {
-			if i > 0 {
-				s.log.Warn("chat model quota exhausted, using fallback", "model", model)
-			}
-			got := false
-			err = s.deps.Gemini.StreamChat(g.ctx, gemini.ChatRequest{
-				Model:           model,
-				System:          systemPrompt(s.set, s.voice, s.exam),
-				Contents:        g.contents,
-				MaxOutputTokens: 220,
-				Temperature:     0.8,
-			}, func(t string) {
-				got = true
-				onText(t)
-			})
-			if err == nil || got || !gemini.IsQuota(err) {
-				break
-			}
-		}
+		err := s.streamReply(g, onText)
 		if err == nil {
 			push(sp.Flush())
 		}
@@ -275,6 +255,44 @@ func (g *generation) run() {
 		ttsErr = nil // partial audio is better than an error banner
 	}
 	s.post(evGenDone{g: g, llmErr: err, ttsErr: ttsErr})
+}
+
+// streamReply generates the text of g: Claude first when configured, then the
+// Gemini models. A model that already produced text is never replaced, as that
+// text may have been spoken.
+func (s *Session) streamReply(g *generation, onText func(string)) error {
+	req := gemini.ChatRequest{
+		System:          systemPrompt(s.set, s.voice, s.exam),
+		Contents:        g.contents,
+		MaxOutputTokens: 220,
+		Temperature:     0.8,
+	}
+	got := false
+	emit := func(t string) {
+		got = true
+		onText(t)
+	}
+	if s.deps.Claude != nil {
+		req.Model = s.deps.Cfg.ClaudeChat
+		err := s.deps.Claude.StreamChat(g.ctx, req, emit)
+		if err == nil || got || g.ctx.Err() != nil {
+			return err
+		}
+		s.log.Warn("claude reply failed, using gemini", "turn", g.turn, "model", req.Model, "err", err)
+	}
+	var err error
+	// If a model's quota is exhausted before it produced any text, try the next one.
+	for i, model := range s.deps.Cfg.ChatModels() {
+		if i > 0 {
+			s.log.Warn("chat model quota exhausted, using fallback", "model", model)
+		}
+		req.Model = model
+		err = s.deps.Gemini.StreamChat(g.ctx, req, emit)
+		if err == nil || got || !gemini.IsQuota(err) {
+			break
+		}
+	}
+	return err
 }
 
 func speechStyle(s *Session) string {
