@@ -1,6 +1,9 @@
 package catalog
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Every practice language must be complete: nine voices with the default
 // first, a language pack, topics, role-plays and two working exams.
@@ -62,5 +65,53 @@ func TestEveryLanguageIsComplete(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The discussion parts of every exam use the conversation model; the other
+// parts use the cheaper exam model. A new exam must be added here, so that
+// someone decides which of its parts are discussions.
+func TestDiscussionParts(t *testing.T) {
+	want := map[string][]string{
+		"goethe-b1":         {"teil3"},
+		"goethe-b2":         {"teil1-fragen", "teil2"},
+		"ielts-academic":    {"part3"},
+		"ielts-general":     {"part3"},
+		"dele-b1":           {"tarea2"},
+		"dele-b2":           {"tarea1-conv"},
+		"torfl-1":           nil,
+		"torfl-2":           {"task5"},
+		"hskk-intermediate": nil,
+		"hskk-advanced":     nil,
+	}
+	seen := 0
+	for _, l := range Languages {
+		for _, id := range ExamIDs[l] {
+			e, ok := BuildExam(id, 3)
+			if !ok {
+				t.Fatalf("%s: not built", id)
+			}
+			exp, listed := want[id]
+			if !listed {
+				t.Errorf("%s: decide which parts are discussions and list them in this test", id)
+				continue
+			}
+			seen++
+			var got []string
+			for _, ph := range e.Phases {
+				if ph.Discussion {
+					if ph.Kind != PhaseDialog {
+						t.Errorf("%s/%s: only dialogue parts can be discussions", id, ph.ID)
+					}
+					got = append(got, ph.ID)
+				}
+			}
+			if strings.Join(got, ",") != strings.Join(exp, ",") {
+				t.Errorf("%s: discussion parts %v, want %v", id, got, exp)
+			}
+		}
+	}
+	if seen != len(want) {
+		t.Errorf("checked %d exams, the list has %d", seen, len(want))
 	}
 }

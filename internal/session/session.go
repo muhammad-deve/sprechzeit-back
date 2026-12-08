@@ -153,6 +153,8 @@ type (
 	evPhaseTimeout struct{ idx int }
 	evForceAdvance struct{ idx int }
 	evSpecTimeout  struct{ g *generation }
+	evFluxStable   struct{ seq int } // the words of a Flux turn stopped changing
+	evMuted        struct{}          // muted long enough for the transcript to be flushed
 	evReaderClosed struct{ err error }
 )
 
@@ -179,6 +181,13 @@ type Session struct {
 	pendingText    []string
 	pendingWords   []speech.TimedWord
 	lastWordEnd    float64
+	flux           bool    // Deepgram decides when the learner's turn ends
+	fluxTaken      float64 // end of the last word already used by a finished turn
+	echoTurn       bool    // the current Flux turn began while the partner was speaking
+	lastInterim    string
+	fluxSeq        int // counts changes of the current Flux turn's words
+	muted          bool
+	finalizedWord  float64 // end of the last word we asked Deepgram to finalize after
 	finalAt        time.Time
 	gen            *generation
 	turnSeq        int
@@ -245,6 +254,7 @@ func Run(ctx context.Context, conn *websocket.Conn, deps Deps, ip string) {
 		return
 	}
 	s.dg = dg
+	s.flux = deepgram.Options{Language: set.Lang.STTCode()}.Flux()
 	defer dg.Close()
 	s.start = time.Now()
 
@@ -408,6 +418,15 @@ func (s *Session) onEvent(ev any) {
 		if s.gen == e.g && !e.g.isCommitted() {
 			s.endUserTurn()
 		}
+	case evFluxStable:
+		if e.seq == s.fluxSeq && len(s.pendingText) > 0 && !s.partnerActive() {
+			s.log.Warn("flux did not end the turn, ending it here")
+			s.endUserTurn()
+		}
+	case evMuted:
+		if s.muted && !s.flux {
+			s.endUserTurn()
+		}
 	case evPhaseTimeout:
 		s.onPhaseTimeout(e.idx)
 	case evForceAdvance:
@@ -421,6 +440,13 @@ func (s *Session) onClient(m clientMsg) {
 	switch m.Type {
 	case "mute":
 		s.log.Info("mute", "muted", m.Muted)
+		s.muted = m.Muted
+		if m.Muted {
+			// No more audio follows, so Deepgram would never see the silence
+			// that ends the turn: flush the transcript and end it here.
+			go s.dg.Finalize(s.ctx)
+			time.AfterFunc(800*time.Millisecond, func() { s.post(evMuted{}) })
+		}
 	case "barge_in":
 		if s.partnerActive() {
 			s.bargeIn("client-vad")
@@ -470,6 +496,10 @@ func (s *Session) onTranscript(e deepgram.Event) {
 		s.dgEvents = map[string]int{}
 	}
 	s.dgEvents[e.Type]++
+	if s.flux && e.Type != "Reconnected" && e.Type != "Closed" {
+		s.onFlux(e)
+		return
+	}
 	switch e.Type {
 	case "Results":
 		text := strings.TrimSpace(e.Transcript)
@@ -496,6 +526,10 @@ func (s *Session) onTranscript(e deepgram.Event) {
 		}
 		if !e.IsFinal {
 			s.send(map[string]any{"type": "transcript", "role": "user", "text": strings.TrimSpace(strings.Join(append(append([]string{}, s.pendingText...), text), " ")), "final": false})
+			if end, ok := needsFinalize(e, s.finalizedWord, wordGap); ok {
+				s.finalizedWord = end
+				go s.dg.Finalize(s.ctx)
+			}
 			return
 		}
 		s.pendingText = append(s.pendingText, text)
@@ -508,6 +542,11 @@ func (s *Session) onTranscript(e deepgram.Event) {
 			s.lastWordEnd = w.End
 		}
 		s.send(map[string]any{"type": "transcript", "role": "user", "text": strings.Join(s.pendingText, " "), "final": false})
+		if s.muted {
+			s.finalAt = time.Now()
+			s.endUserTurn()
+			return
+		}
 		if e.SpeechFinal {
 			s.finalAt = time.Now()
 			s.speculate()
@@ -516,11 +555,127 @@ func (s *Session) onTranscript(e deepgram.Event) {
 		s.endUserTurn()
 	case "Reconnected":
 		s.log.Info("deepgram reconnected")
+		if s.flux {
+			s.endUserTurn() // the new connection knows nothing of this turn
+		}
 	case "Closed":
 		s.log.Error("deepgram lost", "err", e.Err)
 		s.send(map[string]any{"type": "error", "code": "stt_lost"})
 		s.finish("stt_lost")
 	}
+}
+
+// onFlux handles the events of a Flux stream. Each one carries the whole turn
+// so far, so the pending text is replaced rather than extended. It is kept up
+// to date during the turn because an exam phase can end in the middle of it.
+func (s *Session) onFlux(e deepgram.Event) {
+	text, words := freshText(e, s.fluxTaken)
+	ended := e.Type == "EndOfTurn"
+	if ended {
+		defer func() { s.echoTurn, s.lastInterim = false, "" }()
+	}
+	if e.Type == "TurnResumed" {
+		s.dropSpeculation() // the learner kept talking
+	}
+	if text == "" {
+		return
+	}
+	if s.partnerActive() {
+		partner := s.lastPartner
+		if s.gen != nil {
+			partner += " " + s.gen.fullText()
+		}
+		if isEcho(text, partner) || !substantial(text) {
+			s.echoTurn = true
+			if len(words) >= 3 && isEcho(text, partner) {
+				s.fluxTaken = words[len(words)-1].End // keep it out of what the learner says next
+			}
+			return // our own voice leaking into the mic, or a short backchannel
+		}
+		s.bargeIn("stt")
+	} else if s.echoTurn && isEcho(text, s.lastPartner) {
+		return // the tail of it, after the partner stopped
+	}
+	if s.gen != nil && s.gen.userText != text {
+		s.dropSpeculation()
+	}
+	if len(s.pendingText) != 1 || s.pendingText[0] != text {
+		s.fluxSeq++
+		seq := s.fluxSeq
+		time.AfterFunc(fluxStable, func() { s.post(evFluxStable{seq}) })
+	}
+	s.pendingText = []string{text}
+	s.pendingWords = make([]speech.TimedWord, 0, len(words))
+	for _, w := range words {
+		s.pendingWords = append(s.pendingWords, speech.TimedWord{Word: w.Word, Start: w.Start, End: w.End})
+		s.lastWordEnd = w.End
+	}
+	switch e.Type {
+	case "EagerEndOfTurn":
+		s.finalAt = time.Now()
+		s.speculate()
+	case "EndOfTurn":
+		s.finalAt = time.Now()
+		s.endUserTurn()
+	default:
+		if text != s.lastInterim {
+			s.lastInterim = text
+			s.send(map[string]any{"type": "transcript", "role": "user", "text": text, "final": false})
+		}
+		// Flux can hesitate for seconds when others talk in the background.
+		if end, ok := needsFinalize(e, s.finalizedWord, fluxWordGap); ok {
+			s.finalizedWord = end
+			go s.dg.Finalize(s.ctx)
+		}
+	}
+}
+
+// freshText returns the part of a Flux turn after the words that end at taken,
+// which a finished turn has already used.
+func freshText(e deepgram.Event, taken float64) (string, []deepgram.Word) {
+	i := 0
+	for i < len(e.Words) && e.Words[i].End <= taken+0.05 {
+		i++
+	}
+	if i == 0 {
+		return strings.TrimSpace(e.Transcript), e.Words
+	}
+	var parts []string
+	for _, w := range e.Words[i:] {
+		parts = append(parts, w.Word)
+	}
+	return strings.Join(parts, " "), e.Words[i:]
+}
+
+func (s *Session) dropSpeculation() {
+	if s.gen != nil && !s.gen.isCommitted() {
+		s.gen.cancel()
+		s.gen = nil
+	}
+}
+
+// fluxWordGap is the backstop for Flux, which normally ends turns by itself.
+const fluxWordGap = 1.3
+
+// fluxStable is the last resort: no new words for this long end the turn even
+// if Flux stays silent about it.
+const fluxStable = 2200 * time.Millisecond
+
+// wordGap is the silence after the last word that ends an utterance even if
+// Deepgram's endpointing does not react.
+const wordGap = 0.5
+
+// needsFinalize reports whether Deepgram should be told to end the utterance:
+// its endpointing listens for silence and can miss the end of speech for
+// several seconds over a fan, traffic or other low noise, while the transcript
+// already shows that no words follow. asked is the last word end it was told
+// about; the returned value is the new one.
+func needsFinalize(e deepgram.Event, asked, gap float64) (float64, bool) {
+	if e.IsFinal || e.SilenceAfter() < gap {
+		return asked, false
+	}
+	end := e.Words[len(e.Words)-1].End
+	return end, end > asked+0.1 // word ends move slightly between interim results
 }
 
 // speculate starts generating the reply as soon as Deepgram detects the end
@@ -538,13 +693,16 @@ func (s *Session) speculate() {
 	g.lat.Final = s.finalAt
 	s.gen = g
 	go g.run()
-	time.AfterFunc(1400*time.Millisecond, func() { s.post(evSpecTimeout{g}) })
+	if !s.flux { // Flux always confirms or resumes the turn itself
+		time.AfterFunc(1400*time.Millisecond, func() { s.post(evSpecTimeout{g}) })
+	}
 }
 
 func (s *Session) endUserTurn() {
 	if len(s.pendingText) == 0 {
 		return
 	}
+	s.fluxTaken = s.lastWordEnd
 	text := strings.Join(s.pendingText, " ")
 	s.transcript = append(s.transcript, Line{Role: "user", Text: text, At: s.elapsed()})
 	s.history = append(s.history, gemini.Text("user", text))
@@ -661,16 +819,38 @@ func (s *Session) finishExam() {
 	s.finish("exam_complete")
 }
 
+// claudeModel picks the Claude model for the next turn: the cheaper exam
+// model for exam parts that mostly ask set questions, and the conversation
+// model for free conversation, role-play and the discussion parts of exams.
+func (s *Session) claudeModel() string {
+	cfg := s.deps.Cfg
+	if s.exam == nil || cfg.ClaudeExamChat == "" {
+		return cfg.ClaudeChat
+	}
+	if s.phaseIdx >= 0 && s.phaseIdx < len(s.exam.Phases) && s.exam.Phases[s.phaseIdx].Discussion {
+		return cfg.ClaudeChat
+	}
+	return cfg.ClaudeExamChat
+}
+
+// The request history keeps the first historyHead messages (the session
+// start) and a window of at most historyWindow recent messages. The window
+// moves forward historyStep messages at a time, so the start of the request
+// stays identical for several turns and the prompt cache can reuse it. A
+// window that moved every turn would change everything after the head on each
+// request, and every cache read would become a cache write.
+const historyHead, historyWindow, historyStep = 2, 24, 12
+
 // contents builds the request history (capped for speed) plus extra turns.
 func (s *Session) contents(extra ...gemini.Content) []gemini.Content {
-	const keepHead, keepTail = 2, 24
 	h := s.history
-	if len(h) > keepHead+keepTail {
-		tail := h[len(h)-keepTail:]
+	if over := len(h) - historyHead - historyWindow; over > 0 {
+		drop := (over + historyStep - 1) / historyStep * historyStep
+		tail := h[historyHead+drop:]
 		for len(tail) > 0 && tail[0].Role != "user" {
 			tail = tail[1:]
 		}
-		h = append(append([]gemini.Content{}, h[:keepHead]...), tail...)
+		h = append(append([]gemini.Content{}, h[:historyHead]...), tail...)
 	} else {
 		h = append([]gemini.Content{}, h...)
 	}
@@ -804,7 +984,8 @@ func (s *Session) finish(reason string) {
 	go s.dg.Close()
 	s.deps.Metrics.LogSummary(s.log, s.lats)
 
-	ctx, cancel := context.WithTimeout(s.ctx, 75*time.Second)
+	// Room for the Claude report (60 s) plus one Gemini fallback (35 s).
+	ctx, cancel := context.WithTimeout(s.ctx, 110*time.Second)
 	defer cancel()
 	rep := s.buildReport(ctx)
 	s.send(map[string]any{"type": "report", "report": rep})

@@ -256,7 +256,7 @@ func buildTORFL2(seed int) Exam {
 			NewPhase("task4", Localized{"Part 4 · Talking about a topic", "Teil 4 · Über ein Thema sprechen"}, PhaseMonologue, 3*time.Minute,
 				"ТРКИ-2 task 4: the candidate speaks on the topic, following the plan on the card. Stay silent and listen."),
 			NewPhase("task5", Localized{"Part 5 · Discussion", "Teil 5 · Diskussion"}, PhaseDialog, 4*time.Minute,
-				"ТРКИ-2 discussion: talk with the candidate about the question on the card, which continues the topic of part 4. Take a clear position, give arguments, challenge the candidate's points politely, and ask them to justify and give examples. Keep your turns short so the candidate speaks most of the time."),
+				"ТРКИ-2 discussion: talk with the candidate about the question on the card, which continues the topic of part 4. Take a clear position, give arguments, challenge the candidate's points politely, and ask them to justify and give examples. Keep your turns short so the candidate speaks most of the time.").AsDiscussion(),
 		},
 	}
 	e.Phases[0].Card = "Примите участие в диалоге. Ответьте собеседнику, выразите своё мнение или отношение.\nТема: «" + theme + "»."

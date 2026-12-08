@@ -25,6 +25,24 @@ type Client struct {
 	// FirstToken bounds the wait for the first text of a streamed reply, so a
 	// slow request leaves the caller time to use its fallback. Zero disables it.
 	FirstToken time.Duration
+	// OnUsage, if set, receives the token counts of every request, including
+	// cancelled ones (they are billed for what was processed).
+	OnUsage func(Usage)
+}
+
+// Usage is the billed token count of one request.
+type Usage struct {
+	Model      string
+	Input      int64 // uncached input
+	CacheRead  int64 // input read from the prompt cache (about 1/10 of the input price or less)
+	CacheWrite int64 // input written to the prompt cache (1.25x the input price)
+	Output     int64
+}
+
+func (c *Client) report(u Usage) {
+	if c.OnUsage != nil && (u.Input > 0 || u.CacheRead > 0 || u.CacheWrite > 0 || u.Output > 0) {
+		c.OnUsage(u)
+	}
 }
 
 func New(key string, opts ...option.RequestOption) *Client {
@@ -72,17 +90,33 @@ func system(text string) []anthropic.TextBlockParam {
 	return []anthropic.TextBlockParam{{Text: text}}
 }
 
+// cachedSystem marks the system prompt as a prompt-cache breakpoint. It stays
+// the same for a whole session, so every request after the first reads it
+// from the cache, even after the history window moves.
+func cachedSystem(text string) []anthropic.TextBlockParam {
+	b := system(text)
+	if len(b) > 0 {
+		b[0].CacheControl = anthropic.NewCacheControlEphemeralParam()
+	}
+	return b
+}
+
 // thinkingRoom is added to the reply limit of models that always think, as
 // thinking counts toward max_tokens.
 const thinkingRoom = 1024
 
+// chatParams builds a conversation request with prompt caching: the system
+// prompt is one cache breakpoint, and the top-level cache_control puts a
+// second one on the last message, so the next turn reads the history up to
+// there and pays the write price only for the newest messages.
 func chatParams(r gemini.ChatRequest) anthropic.MessageNewParams {
 	p := anthropic.MessageNewParams{
 		Model:        r.Model,
 		MaxTokens:    int64(r.MaxOutputTokens),
-		System:       system(r.System),
+		System:       cachedSystem(r.System),
 		Messages:     messages(r.Contents),
 		OutputConfig: anthropic.OutputConfigParam{Effort: anthropic.OutputConfigEffortLow},
+		CacheControl: anthropic.NewCacheControlEphemeralParam(),
 	}
 	// r.Temperature is dropped on purpose: current models reject it.
 	switch {
@@ -110,8 +144,13 @@ func (c *Client) StreamChat(ctx context.Context, r gemini.ChatRequest, onText fu
 	defer stream.Close()
 	got := false
 	var stop anthropic.StopReason
+	u := Usage{Model: r.Model}
+	defer func() { c.report(u) }()
 	for stream.Next() {
 		switch ev := stream.Current().AsAny().(type) {
+		case anthropic.MessageStartEvent:
+			mu := ev.Message.Usage
+			u.Input, u.CacheRead, u.CacheWrite, u.Output = mu.InputTokens, mu.CacheReadInputTokens, mu.CacheCreationInputTokens, mu.OutputTokens
 		case anthropic.ContentBlockDeltaEvent:
 			d, ok := ev.Delta.AsAny().(anthropic.TextDelta)
 			if !ok || d.Text == "" {
@@ -126,6 +165,7 @@ func (c *Client) StreamChat(ctx context.Context, r gemini.ChatRequest, onText fu
 			onText(d.Text)
 		case anthropic.MessageDeltaEvent:
 			stop = ev.Delta.StopReason
+			u.Output = ev.Usage.OutputTokens // cumulative
 		}
 	}
 	if err := stream.Err(); err != nil {
@@ -156,6 +196,7 @@ func (c *Client) GenerateJSON(ctx context.Context, model, sys, prompt string, sc
 	if err != nil {
 		return nil, fmt.Errorf("claude: %w", err)
 	}
+	c.report(Usage{Model: model, Input: msg.Usage.InputTokens, CacheRead: msg.Usage.CacheReadInputTokens, CacheWrite: msg.Usage.CacheCreationInputTokens, Output: msg.Usage.OutputTokens})
 	if msg.StopReason != anthropic.StopReasonEndTurn {
 		return nil, fmt.Errorf("claude: incomplete JSON (stop reason %q)", msg.StopReason)
 	}

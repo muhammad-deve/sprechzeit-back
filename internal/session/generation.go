@@ -20,6 +20,7 @@ type generation struct {
 	s        *Session
 	turn     int
 	kind     string // "reply", "opener", "note"
+	model    string // Claude model for this turn, chosen when the generation starts
 	userText string
 	contents []gemini.Content
 	lat      *TurnLatency
@@ -32,6 +33,7 @@ type generation struct {
 
 	gate      sync.Mutex
 	committed bool
+	confirmed chan struct{} // closed once committed
 	held      []func()
 
 	mu       sync.Mutex
@@ -45,7 +47,10 @@ type generation struct {
 func (s *Session) newGeneration(kind string, committed bool) *generation {
 	s.turnSeq++
 	ctx, cancel := context.WithCancel(s.ctx)
-	g := &generation{s: s, turn: s.turnSeq, kind: kind, ctx: ctx, cancelFn: cancel, committed: committed, lat: &TurnLatency{Turn: s.turnSeq, Kind: kind}}
+	g := &generation{s: s, turn: s.turnSeq, kind: kind, model: s.claudeModel(), ctx: ctx, cancelFn: cancel, committed: committed, confirmed: make(chan struct{}), lat: &TurnLatency{Turn: s.turnSeq, Kind: kind}}
+	if committed {
+		close(g.confirmed)
+	}
 	if kind == "reply" {
 		s.lats[g.turn] = g.lat
 		for t := range s.lats {
@@ -92,6 +97,7 @@ func (g *generation) commit() {
 		return
 	}
 	g.committed = true
+	close(g.confirmed)
 	for _, fn := range g.held {
 		if g.ctx.Err() != nil {
 			break
@@ -197,13 +203,13 @@ func (g *generation) run() {
 		llmErr <- err
 	}()
 
-	// Up to four sentences are synthesised in parallel; audio is forwarded
-	// strictly in sentence order.
-	queue := make(chan ttsItem, 3)
+	// At most two speech requests per reply (see ttsTexts), synthesised in
+	// parallel; audio is forwarded strictly in order.
+	queue := make(chan ttsItem, 1)
 	go func() {
 		defer close(queue)
-		for sen := range sentences {
-			it := ttsItem{text: sen, pcm: make(chan []byte, 512), err: make(chan error, 1)}
+		for text := range ttsTexts(g.ctx, sentences, g.confirmed) {
+			it := ttsItem{text: text, pcm: make(chan []byte, 512), err: make(chan error, 1)}
 			select {
 			case queue <- it:
 			case <-g.ctx.Done():
@@ -257,6 +263,50 @@ func (g *generation) run() {
 	s.post(evGenDone{g: g, llmErr: err, ttsErr: ttsErr})
 }
 
+// ttsTexts groups the sentences of a reply into speech requests. Gemini limits
+// TTS requests per minute (10 on Tier 1), and one request per sentence used that
+// up within two or three turns. So the first sentence goes alone, letting the
+// partner start speaking quickly, and the rest of the reply follows as one
+// request once its text is complete. While the first sentence plays, the rest
+// is usually ready. A speculative reply may still be dropped, so its second
+// request waits until the turn is confirmed.
+func ttsTexts(ctx context.Context, sentences <-chan string, confirmed <-chan struct{}) <-chan string {
+	out := make(chan string, 1)
+	go func() {
+		defer close(out)
+		send := func(text string) bool {
+			select {
+			case out <- text:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		var rest []string
+		first := true
+		for sen := range sentences {
+			if first {
+				first = false
+				if !send(sen) {
+					return
+				}
+				continue
+			}
+			rest = append(rest, sen)
+		}
+		if len(rest) == 0 {
+			return
+		}
+		select {
+		case <-confirmed:
+		case <-ctx.Done():
+			return
+		}
+		send(strings.Join(rest, " "))
+	}()
+	return out
+}
+
 // streamReply generates the text of g: Claude first when configured, then the
 // Gemini models. A model that already produced text is never replaced, as that
 // text may have been spoken.
@@ -273,7 +323,7 @@ func (s *Session) streamReply(g *generation, onText func(string)) error {
 		onText(t)
 	}
 	if s.deps.Claude != nil {
-		req.Model = s.deps.Cfg.ClaudeChat
+		req.Model = g.model
 		err := s.deps.Claude.StreamChat(g.ctx, req, emit)
 		if err == nil || got || g.ctx.Err() != nil {
 			return err

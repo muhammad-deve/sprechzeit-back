@@ -272,6 +272,16 @@ func (c *Client) hedgeAfter(ctx context.Context, after time.Duration, stream fun
 	results := make(chan result, 2)
 	cancels := make([]context.CancelFunc, 0, 2)
 	var mu sync.Mutex
+	// On cancel this returns while a stream may still be reading its response.
+	// The caller may then close what emit writes to (a barge-in did, and the
+	// server panicked), so no emit may run once this function has returned.
+	var emitMu sync.Mutex
+	returned := false
+	defer func() {
+		emitMu.Lock()
+		returned = true
+		emitMu.Unlock()
+	}()
 	start := func(id int32) {
 		actx, cancel := context.WithCancel(ctx)
 		mu.Lock()
@@ -280,6 +290,11 @@ func (c *Client) hedgeAfter(ctx context.Context, after time.Duration, stream fun
 		go func() {
 			err := stream(actx, func(b []byte) bool {
 				if winner.Load() != id && !winner.CompareAndSwap(-1, id) {
+					return false
+				}
+				emitMu.Lock()
+				defer emitMu.Unlock()
+				if returned {
 					return false
 				}
 				emit(b)
@@ -535,7 +550,9 @@ func ttsBody(r TTSRequest) map[string]any {
 func (c *Client) StreamTTS(ctx context.Context, r TTSRequest, onPCM func([]byte)) error {
 	r.MimeType = "AUDIO_L16"
 	url := baseURL + r.Model + ":streamGenerateContent?alt=sse"
-	return c.hedge(ctx, func(ctx context.Context, emit func([]byte) bool) error {
+	// No hedging: TTS is limited by requests per minute (10 on Tier 1), and a
+	// second copy of a slow request costs one of them.
+	return c.hedgeAfter(ctx, 0, func(ctx context.Context, emit func([]byte) bool) error {
 		return withRetry(ctx, func(ctx context.Context, emitted *bool) error {
 			resp, err := c.post(ctx, url, ttsBodyCompat(r, c.compat(r.Model)))
 			for i := 0; i < 2 && err != nil && c.learnCompat(r.Model, err); i++ {

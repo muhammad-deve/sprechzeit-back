@@ -47,6 +47,10 @@ func main() {
 	var cl *claude.Client
 	if cfg.ClaudeKey != "" {
 		cl = claude.New(cfg.ClaudeKey)
+		// One line per request, so costs and prompt-cache hits can be checked.
+		cl.OnUsage = func(u claude.Usage) {
+			log.Info("claude usage", "model", u.Model, "input", u.Input, "cache_read", u.CacheRead, "cache_write", u.CacheWrite, "output", u.Output)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -99,11 +103,11 @@ func main() {
 		defer cancel()
 		srv.Shutdown(sctx)
 	}()
-	chatModel, reportModel := cfg.ChatModel, cfg.ReportModel
+	chatModel, examModel, reportModel := cfg.ChatModel, cfg.ChatModel, cfg.ReportModel
 	if cl != nil {
-		chatModel, reportModel = cfg.ClaudeChat, cfg.ClaudeReport
+		chatModel, examModel, reportModel = cfg.ClaudeChat, cfg.ClaudeExamChat, cfg.ClaudeReport
 	}
-	log.Info("listening", "url", "http://localhost:"+cfg.Port, "chat_model", chatModel, "tts_model", cfg.TTSModel, "report_model", reportModel)
+	log.Info("listening", "url", "http://localhost:"+cfg.Port, "chat_model", chatModel, "exam_chat_model", examModel, "tts_model", cfg.TTSModel, "report_model", reportModel)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("server stopped", "err", err)
 		os.Exit(1)
@@ -142,9 +146,18 @@ func smokeTest(ctx context.Context, cfg config.Config, gm *gemini.Client, cl *cl
 	}
 	const claudeCheck = "claude text"
 	if cl != nil {
-		checks[claudeCheck] = func() error {
+		// Chat requests to each configured conversation model, so a mistyped
+		// model name shows up at startup. The report model is checked with a
+		// lookup only, as a generation request to it would cost more.
+		checks[claudeCheck+" ("+cfg.ClaudeChat+")"] = func() error {
 			return cl.StreamChat(ctx, gemini.ChatRequest{Model: cfg.ClaudeChat, Contents: []gemini.Content{gemini.Text("user", "Reply with the single word OK.")}, MaxOutputTokens: 16}, func(string) {})
 		}
+		if cfg.ClaudeExamChat != cfg.ClaudeChat {
+			checks[claudeCheck+" ("+cfg.ClaudeExamChat+")"] = func() error {
+				return cl.StreamChat(ctx, gemini.ChatRequest{Model: cfg.ClaudeExamChat, Contents: []gemini.Content{gemini.Text("user", "Reply with the single word OK.")}, MaxOutputTokens: 16}, func(string) {})
+			}
+		}
+		checks[claudeCheck+" ("+cfg.ClaudeReport+")"] = func() error { return cl.Warm(ctx, cfg.ClaudeReport) }
 	}
 	results := make(chan result, len(checks))
 	var wg sync.WaitGroup
@@ -163,8 +176,8 @@ func smokeTest(ctx context.Context, cfg config.Config, gm *gemini.Client, cl *cl
 		switch {
 		case r.err == nil:
 			log.Info("smoke test ok", "api", r.name, "took", r.took.Round(time.Millisecond))
-		case r.name == claudeCheck:
-			log.Warn("smoke test: claude unavailable, gemini will generate text", "fix_config", claude.IsConfig(r.err), "err", r.err)
+		case strings.HasPrefix(r.name, claudeCheck):
+			log.Warn("smoke test: claude unavailable, gemini will generate text", "api", r.name, "fix_config", claude.IsConfig(r.err), "err", r.err)
 		case gemini.IsBusy(r.err):
 			log.Warn("smoke test: service busy, continuing", "api", r.name, "err", r.err)
 		default:

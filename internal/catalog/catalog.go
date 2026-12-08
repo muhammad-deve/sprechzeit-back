@@ -439,6 +439,17 @@ type Phase struct {
 	Brief string `json:"-"`
 	// Card is shown to the learner (task card, cue card). Filled per session.
 	Card string `json:"card,omitempty"`
+	// Discussion marks a part where the examiner reacts to the candidate's
+	// ideas (follow-up questions, arguing a position) instead of asking set
+	// questions. These parts use the conversation model; the rest of an exam
+	// uses the cheaper exam model.
+	Discussion bool `json:"-"`
+}
+
+// AsDiscussion returns the phase marked as a discussion part.
+func (ph Phase) AsDiscussion() Phase {
+	ph.Discussion = true
+	return ph
 }
 
 type Exam struct {
@@ -526,7 +537,7 @@ func BuildExam(id string, seed int) (Exam, bool) {
 			p("teil2", Localized{"Part 2 · Presentation", "Teil 2 · Präsentation"}, PhaseMonologue, 3*time.Minute,
 				"The candidate gives a short presentation on the card topic. Stay silent and listen."),
 			p("teil3", Localized{"Part 3 · Discussing the presentation", "Teil 3 · Über die Präsentation sprechen"}, PhaseDialog, 2*time.Minute,
-				"Goethe B1 Sprechen Teil 3: first give brief feedback on the candidate's presentation (one sentence), then ask one or two follow-up questions about it. Answer their questions if they ask any."),
+				"Goethe B1 Sprechen Teil 3: first give brief feedback on the candidate's presentation (one sentence), then ask one or two follow-up questions about it. Answer their questions if they ask any.").AsDiscussion(),
 		}}
 		e.Phases[0].Card = plan
 		e.Phases[1].Card = talk
@@ -541,9 +552,9 @@ func BuildExam(id string, seed int) (Exam, bool) {
 			p("teil1", Localized{"Part 1 · Giving a talk", "Teil 1 · Vortrag halten"}, PhaseMonologue, 4*time.Minute,
 				"The candidate gives a structured talk on the card topic. Stay silent and listen."),
 			p("teil1-fragen", Localized{"Part 1 · Questions", "Teil 1 · Rückfragen"}, PhaseDialog, 1*time.Minute,
-				"Ask one or two follow-up questions about the candidate's talk, as the exam partner would."),
+				"Ask one or two follow-up questions about the candidate's talk, as the exam partner would.").AsDiscussion(),
 			p("teil2", Localized{"Part 2 · Discussion", "Teil 2 · Diskussion"}, PhaseDialog, 5*time.Minute,
-				"Goethe B2 Sprechen Teil 2: discuss the card question with the candidate. Take a clear position, give arguments, react to their arguments, sometimes disagree, and try to reach a conclusion together. Keep turns short."),
+				"Goethe B2 Sprechen Teil 2: discuss the card question with the candidate. Take a clear position, give arguments, react to their arguments, sometimes disagree, and try to reach a conclusion together. Keep turns short.").AsDiscussion(),
 		}}
 		e.Phases[0].Card = talk
 		e.Phases[1].Card = talk
@@ -575,7 +586,7 @@ func buildIELTS(id string, title, note Localized, part1, cues []string, part3Foc
 		p("part2", Localized{"Part 2 · Long turn", "Teil 2 · Langer Redebeitrag"}, PhaseMonologue, 2*time.Minute,
 			"IELTS Speaking Part 2: the candidate speaks for up to two minutes on the cue card. Stay silent and listen."),
 		p("part3", Localized{"Part 3 · Discussion", "Teil 3 · Diskussion"}, PhaseDialog, 4*time.Minute,
-			"IELTS Speaking Part 3. Ask abstract, discussion-style questions connected to the Part 2 topic, one at a time, focusing on "+part3Focus+". Ask the candidate to justify, compare and speculate. Do not give your own opinion at length."),
+			"IELTS Speaking Part 3. Ask abstract, discussion-style questions connected to the Part 2 topic, one at a time, focusing on "+part3Focus+". Ask the candidate to justify, compare and speculate. Do not give your own opinion at length.").AsDiscussion(),
 	}}
 	e.Phases[0].Card = "Topics: " + topicA + ", " + topicB
 	e.Phases[1].Card = cue

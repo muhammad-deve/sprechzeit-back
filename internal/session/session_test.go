@@ -1,11 +1,14 @@
 package session
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"sprechzeit/internal/catalog"
+	"sprechzeit/internal/deepgram"
 	"sprechzeit/internal/gemini"
 )
 
@@ -51,6 +54,41 @@ func TestEchoAndSubstantial(t *testing.T) {
 	}
 }
 
+func TestNeedsFinalize(t *testing.T) {
+	ev := func(wordEnd, audioEnd float64, final bool) deepgram.Event {
+		return deepgram.Event{Type: "Results", IsFinal: final, AudioEnd: audioEnd, Words: []deepgram.Word{{Word: "hi", End: wordEnd}}}
+	}
+	for i, c := range []struct {
+		e     deepgram.Event
+		asked float64
+		want  bool
+	}{
+		{ev(3, 3.2, false), 0, false},           // still talking
+		{ev(3, 3.6, false), 0, true},            // silence over noise
+		{ev(3.05, 4.6, false), 3, false},        // already asked for this word
+		{ev(6, 6.8, false), 3, true},            // a later pause
+		{ev(3, 3.6, true), 0, false},            // already final
+		{deepgram.Event{AudioEnd: 9}, 0, false}, // no words
+	} {
+		if _, got := needsFinalize(c.e, c.asked, wordGap); got != c.want {
+			t.Errorf("case %d: got %v", i, got)
+		}
+	}
+}
+
+func TestFreshText(t *testing.T) {
+	e := deepgram.Event{Transcript: "One two three.", Words: []deepgram.Word{{Word: "One", End: 1}, {Word: "two", End: 2}, {Word: "three.", End: 3}}}
+	if got, w := freshText(e, 0); got != "One two three." || len(w) != 3 {
+		t.Errorf("nothing taken: %q %d", got, len(w))
+	}
+	if got, w := freshText(e, 2); got != "three." || len(w) != 1 {
+		t.Errorf("two words taken: %q %d", got, len(w))
+	}
+	if got, _ := freshText(e, 3); got != "" {
+		t.Errorf("all taken: %q", got)
+	}
+}
+
 func TestContentsMergeAndCap(t *testing.T) {
 	s := &Session{}
 	s.history = append(s.history, gemini.Text("user", "[SESSION START]"), gemini.Text("model", "Hallo!"))
@@ -73,6 +111,127 @@ func TestContentsMergeAndCap(t *testing.T) {
 	last := got[len(got)-1]
 	if last.Role != "user" || last.Parts[0].Text != "monolog 1\nmonolog 2" {
 		t.Fatalf("consecutive user turns must merge: %q", last.Parts[0].Text)
+	}
+}
+
+// The prompt cache only helps if each request starts with the previous one.
+// The history window may break that only when it moves, every few turns.
+func TestContentsWindowKeepsPrefixStable(t *testing.T) {
+	s := &Session{}
+	s.history = append(s.history, gemini.Text("user", "[SESSION START]"), gemini.Text("model", "Hallo!"))
+	isPrefix := func(a, b []gemini.Content) bool {
+		if len(a) > len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i].Role != b[i].Role || a[i].Parts[0].Text != b[i].Parts[0].Text {
+				return false
+			}
+		}
+		return true
+	}
+	const turns = 60
+	var prev []gemini.Content
+	moves := 0
+	for i := 0; i < turns; i++ {
+		s.history = append(s.history, gemini.Text("user", fmt.Sprint("u", i)))
+		cur := s.contents()
+		if len(cur) > historyHead+historyWindow+1 {
+			t.Fatalf("turn %d: %d messages, history not capped", i, len(cur))
+		}
+		if cur[0].Parts[0].Text != "[SESSION START]" {
+			t.Fatalf("turn %d: head must be kept", i)
+		}
+		if prev != nil && !isPrefix(prev, cur) {
+			moves++
+		}
+		prev = cur
+		s.history = append(s.history, gemini.Text("model", fmt.Sprint("m", i)))
+	}
+	// 60 turns add 120 messages; a window moving 12 messages at a time moves
+	// about 10 times. Moving every turn would be about 50.
+	if moves > turns*2/historyStep+1 {
+		t.Errorf("window moved %d times in %d turns", moves, turns)
+	}
+}
+
+// A reply costs at most two TTS requests, and a speculative reply spends the
+// second one only after the turn is confirmed.
+func TestTTSTexts(t *testing.T) {
+	feed := func(s ...string) <-chan string {
+		ch := make(chan string, len(s))
+		for _, x := range s {
+			ch <- x
+		}
+		close(ch)
+		return ch
+	}
+	collect := func(out <-chan string) []string {
+		var got []string
+		for x := range out {
+			got = append(got, x)
+		}
+		return got
+	}
+	ctx := context.Background()
+	open := make(chan struct{})
+	close(open)
+	for _, c := range []struct {
+		in   []string
+		want string
+	}{
+		{nil, ""},
+		{[]string{"Hi."}, "Hi."},
+		{[]string{"Hi.", "How are you?"}, "Hi.|How are you?"},
+		{[]string{"Oh nice!", "Where?", "When?", "With whom?"}, "Oh nice!|Where? When? With whom?"},
+	} {
+		if got := strings.Join(collect(ttsTexts(ctx, feed(c.in...), open)), "|"); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.in, got, c.want)
+		}
+	}
+
+	confirm := make(chan struct{})
+	out := ttsTexts(ctx, feed("One.", "Two.", "Three."), confirm)
+	if first := <-out; first != "One." {
+		t.Fatalf("first = %q", first)
+	}
+	select {
+	case x := <-out:
+		t.Fatalf("%q sent before the turn was confirmed", x)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(confirm)
+	if rest := collect(out); len(rest) != 1 || rest[0] != "Two. Three." {
+		t.Fatalf("rest = %q", rest)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	out = ttsTexts(cctx, feed("One.", "Two."), make(chan struct{}))
+	<-out
+	cancel()
+	if rest := collect(out); len(rest) != 0 {
+		t.Fatalf("a dropped turn still synthesised %q", rest)
+	}
+}
+
+func TestClaudeModelRouting(t *testing.T) {
+	e, _ := catalog.BuildExam("ielts-academic", 1)
+	s := &Session{phaseIdx: -1}
+	s.deps.Cfg.ClaudeChat, s.deps.Cfg.ClaudeExamChat = "sonnet", "haiku"
+	if got := s.claudeModel(); got != "sonnet" {
+		t.Errorf("conversation uses %q", got)
+	}
+	s.exam = &e
+	for i, want := range []string{"haiku", "haiku", "haiku", "sonnet"} { // part1, part2-prep, part2, part3
+		s.phaseIdx = i
+		if got := s.claudeModel(); got != want {
+			t.Errorf("IELTS %s uses %q, want %q", e.Phases[i].ID, got, want)
+		}
+	}
+	s.deps.Cfg.ClaudeExamChat = ""
+	s.phaseIdx = 0
+	if got := s.claudeModel(); got != "sonnet" {
+		t.Errorf("without an exam model, exams use %q", got)
 	}
 }
 

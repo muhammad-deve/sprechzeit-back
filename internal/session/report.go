@@ -134,7 +134,9 @@ func (s *Session) buildReport(ctx context.Context) Report {
 	}
 	var attempts []attempt
 	if s.deps.Claude != nil {
-		attempts = append(attempts, attempt{s.deps.Cfg.ClaudeReport, 30 * time.Second, s.deps.Claude.GenerateJSON})
+		// 60 s: the default report model (Opus) always thinks before writing,
+		// and a 20-minute transcript makes a long report.
+		attempts = append(attempts, attempt{s.deps.Cfg.ClaudeReport, 60 * time.Second, s.deps.Claude.GenerateJSON})
 	}
 	var models []string
 	for _, m := range append([]string{s.deps.Cfg.ReportModel}, s.deps.Cfg.ChatModels()...) {
